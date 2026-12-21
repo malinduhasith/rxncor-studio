@@ -262,6 +262,17 @@
 .detailLines strong { color: #293448; font-variant-numeric: tabular-nums; }
 .invoiceActions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 7px; padding: 11px 12px; background: #f8f9fb; }
 .invoiceActions form { display: inline-flex; }
+.manualDelivery {
+  display: grid;
+  gap: 9px;
+  padding: 14px;
+  border-bottom: 1px solid #dfe3e8;
+  scroll-margin-top: 5rem;
+}
+.manualDelivery h4 { margin: 0; font-size: .9rem; }
+.manualDelivery p { margin: 0; color: #4f5b6e; font-size: .8rem; }
+.manualDelivery .deliveryNotice { color: #8a351a; font-weight: 650; }
+.manualDelivery .invoiceActions { justify-content: flex-start; padding: 0; background: transparent; }
 .detailColumns { display: grid; grid-template-columns: minmax(0,1fr) 410px; border-bottom: 1px solid #dfe3e8; }
 .detailColumns > div { min-width: 0; border-right: 1px solid #dfe3e8; }
 .detailColumns > aside { min-width: 0; padding: 12px; background: #fbfcfd; }

@@ -36,6 +36,7 @@ import {
   paymentTotals,
   snapshotValue,
   type AgingBucket,
+  type BillingDocumentKind,
   type InvoiceLedgerEvent,
 } from "@/lib/invoices";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
@@ -108,10 +109,15 @@ const noticeMessages: Record<string, string> = {
   "type-locked": "A numbered document cannot change type. Duplicate it instead.",
   "convert-locked": "A declined or already converted estimate cannot be converted. Reopen a declined estimate first.",
   "send-locked": "A void document cannot be sent.",
+  "already-issued": "This draft was already issued. Check its delivery history before choosing Resend.",
   "rate-saved": "Rate saved.",
   "rate-deleted": "Rate deleted.",
   "settings-saved": "Billing settings saved.",
-  "email-error": "Email could not be sent. Check email monitoring before retrying.",
+  "email-error": "Email delivery could not be confirmed. Check email monitoring before sending a second copy.",
+  "email-monthly-quota": "Resend has reached its monthly allowance. You can deliver the PDF from your own email now.",
+  "email-daily-quota": "Resend has reached its daily allowance. You can deliver the PDF from your own email now.",
+  "manual-sent": "Manual delivery recorded. The client can now open the online document.",
+  "manual-stale": "The document has changed. Check its current status and PDF before recording manual delivery.",
   "pdf-error": "The invoice PDF could not be prepared. No email was sent. Please try again.",
   "email-status-error": "The email provider accepted the email, but the document status could not be updated. Check email monitoring before sending again.",
   invalid: "Some required information is missing or invalid.",
@@ -121,6 +127,13 @@ const noticeMessages: Record<string, string> = {
 };
 
 const agingOrder: AgingBucket[] = ["Current", "1–30 days", "31–60 days", "61–90 days", "90+ days"];
+
+function emailDraftLink(recipient: string, documentNumber: string, kind: BillingDocumentKind) {
+  const label = kind === "estimate" ? "Estimate" : "Invoice";
+  const subject = `${label} ${documentNumber} — RXNCOR Studio`.replace(/[\r\n]/g, " ");
+  const body = `Hi,\r\n\r\nPlease find your ${kind} ${documentNumber} attached.\r\n\r\nKind regards,\r\nRXNCOR Studio`;
+  return `mailto:${encodeURIComponent(recipient).replace("%40", "@")}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
+}
 
 function currentTab(tab?: string) {
   return tabs.some((item) => item.key === tab) ? tab! : "register";
@@ -247,6 +260,9 @@ export default async function InvoicesPage({ searchParams }: { searchParams: Pro
     .reduce((sum, event) => sum + Math.max(0, Number(event.metadata?.amount_cents || 0)), 0);
   const monthPaidCents = paymentsReceivedThisMonth - paymentsReversedThisMonth;
   const notice = params.notice ? noticeMessages[params.notice] ?? params.notice.replaceAll("-", " ") : null;
+  const deliveryNotice = activeTab === "register" && selectedInvoice && selectedInvoice.status !== "void"
+    && ["email-error", "email-daily-quota", "email-monthly-quota"].includes(params.notice ?? "")
+    ? notice : null;
 
   return (
     <AdminWorkspaceShell activeView="invoices" counts={{ invoices: overdueInvoices.length }}>
@@ -262,7 +278,7 @@ export default async function InvoicesPage({ searchParams }: { searchParams: Pro
         </header>
 
         <nav className={styles.tabs} aria-label="Billing sections">{tabs.map((tab) => <Link aria-current={activeTab === tab.key ? "page" : undefined} className={activeTab === tab.key ? styles.activeTab : undefined} href={tab.href} key={tab.key}>{tab.label}</Link>)}</nav>
-        {notice ? <div className={styles.notice} role="status"><span>{notice}</span><Link href={activeTab === "register" ? "/admin/invoices" : `/admin/invoices?tab=${activeTab}`}>Dismiss</Link></div> : null}
+        {notice && !deliveryNotice ? <div className={styles.notice} role="status"><span>{notice}</span><Link href={activeTab === "register" ? "/admin/invoices" : `/admin/invoices?tab=${activeTab}`}>Dismiss</Link></div> : null}
 
         {setupMissing ? (
           <section className={styles.setup}><h3>Billing data is unavailable</h3><p>Check the invoice migrations and authenticated database policies, then refresh. No finance action is available while the ledger cannot be read.</p></section>
@@ -317,6 +333,34 @@ export default async function InvoicesPage({ searchParams }: { searchParams: Pro
                 {hasPaymentSidebar ? <aside>{selectedKind === "invoice" && selectedInvoice.status !== "void" && (selectedPayment?.balance ?? 0) > 0 ? <form className={styles.paymentForm} action={recordPaymentAction}><div><span>Payment entry</span><strong>Record money received</strong><small>Remaining balance {aud(selectedPayment?.balance ?? 0)}</small></div><input name="invoice_id" type="hidden" value={selectedInvoice.id} /><label>Amount AUD<input name="amount" required type="number" min="0.01" max={(selectedPayment?.balance ?? 0) / 100} step="0.01" defaultValue={(selectedPayment?.balance ?? 0) / 100} /></label><label>Received on<input name="received_on" required type="date" defaultValue={today} /></label><label>Method<select name="method" defaultValue="bank transfer">{paymentMethods.map((method) => <option key={method}>{method}</option>)}</select></label><label>Reference<input name="reference" placeholder="Transfer reference" /></label><label className={styles.wide}>Internal note<input name="note" placeholder="Optional reconciliation note" /></label><button className="button" type="submit"><CheckCircle2 size={14} /> Record payment</button></form> : null}
                   {selectedPayment?.entries.length ? <div className={styles.paymentHistory}><div><span>Payment history</span><strong>Append-only ledger</strong></div>{selectedPayment.entries.map((entry) => <div className={entry.reversed ? styles.reversedPayment : undefined} key={entry.paymentId}><span><strong>{entry.receivedOn} · {entry.method}</strong><small>{entry.reference || entry.note || "No reference"}{entry.reversed ? " · Reversed" : ""}</small></span><b>{aud(entry.amountCents)}</b>{!entry.reversed ? <form action={reversePaymentAction}><input name="invoice_id" type="hidden" value={selectedInvoice.id} /><input name="payment_id" type="hidden" value={entry.paymentId} /><input name="reason" type="hidden" value="Admin correction" /><ConfirmSubmitButton confirmMessage={`Reverse the ${aud(entry.amountCents)} payment? The original stays in the audit history.`}><RotateCcw size={13} /> Reverse</ConfirmSubmitButton></form> : null}</div>)}</div> : null}</aside> : null}
               </div>
+              {selectedKind && selectedInvoice.status !== "void" ? (
+                <section className={styles.manualDelivery} id="manual-delivery" aria-labelledby="manual-delivery-title">
+                  <h4 id="manual-delivery-title">Send from my email</h4>
+                  {deliveryNotice ? <p className={styles.deliveryNotice} role="alert">{deliveryNotice}</p> : null}
+                  <p>
+                    Download the client PDF and attach it in your email app.
+                    {selectedInvoice.status === "draft" ? " After sending, mark it as sent here to activate the client’s online link." : ""}
+                  </p>
+                  <div className={styles.invoiceActions}>
+                    <a className="button secondary" href={`/invoice/${selectedInvoice.public_token}/pdf?delivery=manual&version=${encodeURIComponent(selectedInvoice.updated_at)}`}>
+                      <FileDown size={15} /> Download client PDF
+                    </a>
+                    <a className="button secondary" href={emailDraftLink(selectedInvoice.client_email, selectedInvoice.invoice_number, selectedKind)}>
+                      <Mail size={15} /> Open email app
+                    </a>
+                    {selectedInvoice.status === "draft" ? (
+                      <form action={invoiceStatusAction}>
+                        <input type="hidden" name="invoice_id" value={selectedInvoice.id} />
+                        <input type="hidden" name="document_version" value={selectedInvoice.updated_at} />
+                        <ConfirmSubmitButton className="button" name="invoice_action" value="manual-sent"
+                          confirmMessage={`Have you already sent ${selectedInvoice.invoice_number} yourself? This records delivery and activates the client link.`}>
+                          <CheckCircle2 size={15} /> Mark as sent
+                        </ConfirmSubmitButton>
+                      </form>
+                    ) : null}
+                  </div>
+                </section>
+              ) : null}
               <div className={styles.activity}><div><span>Activity</span><strong>Document history</strong></div>{selectedEvents.length ? selectedEvents.slice(0, 30).map((event) => <div key={event.id}><span>{event.summary}</span><time dateTime={event.created_at}>{formatDateTime(event.created_at)}</time></div>) : <p>No activity recorded yet.</p>}</div>
             </section> : null}
           </>

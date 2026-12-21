@@ -3656,9 +3656,8 @@ export default async function AdminPage({ searchParams }: AdminPageProps) {
                     <p className="eyebrow">Email chain</p>
                     <h2>Recent email events</h2>
                     <p className="muted">
-                      Every monitored email attempt is logged here: client
-                      gallery updates, ZIP notices, booking replies, contact
-                      confirmations, and admin upload alerts.
+                      Invoices, gallery updates and emails you choose to send appear here.
+                      New public enquiries and shoot requests go straight to their admin inboxes.
                     </p>
                   </div>
                   <span className="pill">

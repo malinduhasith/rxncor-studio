@@ -6,6 +6,10 @@ function normalize(value: string) {
   return value.normalize("NFKC").replace(/[\u200B-\u200D\uFEFF]/g, "").trim().toLowerCase();
 }
 
+export function hasCampaignShortLink(value: string) {
+  return /(?:^|[^a-z0-9_.-])(?:(?:www|preview)\.)?tinyurl\.com(?:[\s/#?:]|$)/i.test(normalize(value));
+}
+
 export function isSpamSubmission(input: PublicForm, honeypot: unknown) {
   if (typeof honeypot === "string" && honeypot.trim()) return true;
   const name = normalize(input.name);

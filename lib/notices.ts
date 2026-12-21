@@ -366,7 +366,21 @@ export const galleryNotices: Record<string, NoticeContent> = {
   }
 };
 
+const shortLinkNotice: NoticeContent = {
+  tone: "warning",
+  title: "Use the original link",
+  message: "Replace the TinyURL in your message with the full address, then submit again."
+};
+
+const browserVerificationNotice: NoticeContent = {
+  tone: "warning",
+  title: "We couldn’t verify this submission",
+  message: "Enable JavaScript and try again, or reach the studio using the email address in the footer."
+};
+
 export const shootRequestNotices: Record<string, NoticeContent> = {
+  "short-link": shortLinkNotice,
+  verification: browserVerificationNotice,
   sent: {
     tone: "success",
     title: "Request sent",
@@ -395,6 +409,8 @@ export const shootRequestNotices: Record<string, NoticeContent> = {
 };
 
 export const contactNotices: Record<string, NoticeContent> = {
+  "short-link": shortLinkNotice,
+  verification: browserVerificationNotice,
   sent: {
     tone: "success",
     title: "Message sent",

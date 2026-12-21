@@ -96,6 +96,23 @@ test("a provider rejection remains a failed delivery when the attachment is pres
   assert.equal(logs.at(-1).status, "failed");
 });
 
+test("billing distinguishes exhausted allowances from a transient provider rate limit", async (t) => {
+  const { email } = emailHarness();
+  let responseName;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ name: responseName }, { status: 429 }));
+  t.mock.method(console, "error", () => {});
+  for (const [name, quota] of [["monthly_quota_exceeded", "monthly"], ["daily_quota_exceeded", "daily"], ["rate_limit_exceeded", undefined]]) {
+    responseName = name;
+    const result = await email.sendInvoiceEmail({ documentKind: "invoice", deliveryKind: "send",
+      invoiceId: invoice.id, invoiceNumber: invoice.invoice_number, clientName: invoice.client_name,
+      clientEmail: invoice.client_email, invoiceUrl, pdf, issueDate: invoice.issue_date,
+      dueDate: invoice.due_date, total: "$100.00", balance: "$100.00" });
+    assert.equal(result.sent, 0);
+    assert.equal(result.failed, 1);
+    assert.equal(result.quota, quota);
+  }
+});
+
 function accessHarness({ status = "sent", user = null, error = null, found = true } = {}) {
   let lookups = 0;
   const db = { from: (table) => {
@@ -153,4 +170,29 @@ test("download returns a named, private PDF and fails closed if the ledger is un
   t.mock.method(console, "error", () => {});
   assert.equal((await request()).status, 503);
   assert.equal(generations, 1);
+});
+
+test("only an admin can prepare the final client PDF for the current draft without issuing it", async () => {
+  const draft = { ...invoice, status: "draft", updated_at: "2026-12-22T00:00:00Z" };
+  let isAdmin = true;
+  const rendered = [];
+  const { GET } = loadTs(new URL("../app/invoice/[token]/pdf/route.ts", import.meta.url), {
+    "@/config/site": { siteConfig: { url: "https://studio.example" } },
+    "@/lib/invoice-document-access": { readClientInvoice: async () => ({ db: {}, invoice: draft, isAdmin }) },
+    "@/lib/invoice-document": { readInvoiceItems: async () => items },
+    "@/lib/invoice-ledger": { readInvoiceLedger: async () => ({ data: [], error: null }) },
+    "@/lib/invoice-pdf": { createInvoicePdf: async (input) => { rendered.push(input.invoice.status); return pdf; } },
+  });
+  const request = (query) => GET(new Request(`${invoiceUrl}/pdf${query}`), { params: Promise.resolve({ token: invoice.public_token }) });
+  const manual = `?delivery=manual&version=${encodeURIComponent(draft.updated_at)}`;
+  assert.equal((await request("")).status, 200);
+  assert.equal((await request(manual)).status, 200);
+  assert.equal((await request("?delivery=manual&version=old")).status, 409);
+  assert.equal(draft.status, "draft");
+  isAdmin = false;
+  assert.equal((await request(manual)).status, 404);
+  isAdmin = true;
+  draft.status = "void";
+  assert.equal((await request(manual)).status, 409);
+  assert.deepEqual(rendered, ["draft", "sent"]);
 });

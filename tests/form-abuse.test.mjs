@@ -20,6 +20,12 @@ test("honeypot and links in the name are rejected", () => {
   assert.equal(guard.isSpamSubmission(legitimate, "https://spam.example"), true);
   assert.equal(guard.isSpamSubmission({ ...legitimate, name: "https://spam.example" }, ""), true);
 });
+test("the campaign shortener is recognised without blocking ordinary client references", () => {
+  assert.equal(guard.hasCampaignShortLink("See HTTPS://WWW.TINY\u200bURL.COM/example"), true);
+  for (const text of ["https://venue.example/photos", "https://not-tinyurl.com/venue", "https://tinyurl.com.example.org/venue"]) {
+    assert.equal(guard.hasCampaignShortLink(text), false);
+  }
+});
 test("duplicate keys ignore name changes, case and whitespace; booking dates remain distinct", () => {
   const a = guard.publicFormKeys("contact", legitimate, "192.0.2.1");
   const b = guard.publicFormKeys("contact", { ...legitimate, name: "Another name", email: "TEST@EXAMPLE.COM", message: `  ${legitimate.message.toUpperCase()}  ` }, "192.0.2.2");
@@ -30,23 +36,36 @@ test("duplicate keys ignore name changes, case and whitespace; booking dates rem
   assert.notEqual(guard.publicFormKeys("shoot", legitimate, "192.0.2.1", "date1").p_duplicate_hash, guard.publicFormKeys("shoot", legitimate, "192.0.2.1", "date2").p_duplicate_hash);
 });
 
-function actionHarness(result = { data: "allowed", error: null }) {
+function actionHarness(result = { data: "allowed", error: null }, verify = async () => ({ isBot: false })) {
   const calls = { rpc: 0, insert: 0, email: 0 };
+  const attemptedEmail = () => { calls.email++; };
+  const inserts = [];
   const actions = loadTs(fileURLToPath(new URL("../app/actions.ts", import.meta.url)), {
     "next/headers": { headers: async () => new Headers() },
     "next/navigation": { redirect: (url) => { throw new Error(url); } },
-    "@/lib/email": { sendContactEmails: async () => { calls.email++; } },
+    "botid/server": { checkBotId: (config) => {
+      assert.equal(config.advancedOptions.checkLevel, "basic");
+      return verify();
+    } },
+    "@/lib/email": { sendContactEmails: attemptedEmail, sendShootRequestEmails: attemptedEmail },
     "@/lib/rate-limit": { clientIpFromHeaders: () => "192.0.2.1", checkRateLimit: () => ({ allowed: true }) },
     "@/lib/form-abuse": guard,
     "@/lib/supabase/admin": { createSupabaseAdminClient: () => ({
       rpc: async () => { calls.rpc++; return result; },
-      from: () => ({ insert: async () => { calls.insert++; return { error: null }; } })
+      from: (table) => {
+        const q = {
+          select: () => q, eq: () => q, lt: () => q, gt: () => q,
+          limit: async () => ({ data: [], error: null }),
+          insert: async (row) => { calls.insert++; inserts.push({ table, row }); return { error: null }; },
+        };
+        return q;
+      },
     }) }
   });
-  return { calls, submit: async (values) => {
+  return { calls, inserts, submit: async (values, action = "submitContactAction") => {
     const form = new FormData();
     for (const [key, value] of Object.entries(values)) form.set(key, value);
-    await actions.submitContactAction(form);
+    await actions[action](form);
   } };
 }
 test("known spam never reaches database insert or either email notification", async () => {
@@ -59,11 +78,33 @@ for (const status of ["duplicate", "rate-limited"]) test(`${status} never sends 
   await assert.rejects(h.submit(legitimate), /contact=rate-limited/);
   assert.deepEqual(h.calls, { rpc: 1, insert: 0, email: 0 });
 });
-test("normal enquiry is saved then passed to the mailer", async () => {
-  const h = actionHarness();
-  await assert.rejects(h.submit(legitimate), /contact=sent/);
-  assert.deepEqual(h.calls, { rpc: 1, insert: 1, email: 1 });
-});
+const booking = { ...legitimate, shoot_type: "Event", location: "Melbourne", preferred_start_at: "2027-03-01T09:00:00Z", preferred_end_at: "2027-03-01T10:00:00Z" };
+for (const [action, values, table, notice] of [
+  ["submitContactAction", legitimate, "contact_inquiries", "contact"],
+  ["submitShootRequestAction", booking, "shoot_requests", "shoot"],
+]) {
+  test(`${action} saves a legitimate submission without consuming email quota`, async (t) => {
+    const h = actionHarness();
+    const network = t.mock.method(globalThis, "fetch", async () => { throw new Error("Unexpected network request"); });
+    await assert.rejects(h.submit(values, action), new RegExp(`${notice}=sent`));
+    assert.deepEqual(h.calls, { rpc: 1, insert: 1, email: 0 });
+    assert.equal(h.inserts[0].table, table);
+    assert.equal(h.inserts[0].row.email, values.email);
+    assert.equal(network.mock.callCount(), 0);
+  });
+  test(`${action} asks for the full link and stores nothing for the blocked shortener`, async () => {
+    const h = actionHarness();
+    await assert.rejects(h.submit({ ...values, message: "Reference: https://tinyurl.com/example" }, action), /short-link/);
+    assert.deepEqual(h.calls, { rpc: 0, insert: 0, email: 0 });
+  });
+  test(`${action} declines unverified or unavailable browser checks before saving`, async () => {
+    for (const verify of [async () => ({ isBot: true }), async () => { throw new Error("check unavailable"); }]) {
+      const h = actionHarness(undefined, verify);
+      await assert.rejects(h.submit(values, action), /verification/);
+      assert.deepEqual(h.calls, { rpc: 0, insert: 0, email: 0 });
+    }
+  });
+}
 test("guard outages fail closed without sending mail", async () => {
   const h = actionHarness({ data: null, error: { code: "TEST_UNAVAILABLE" } });
   await assert.rejects(h.submit(legitimate), /contact=error/);

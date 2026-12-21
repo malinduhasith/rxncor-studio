@@ -3,10 +3,10 @@
 import { headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { z } from "zod";
-import { sendContactEmails, sendShootRequestEmails } from "@/lib/email";
+import { checkBotId } from "botid/server";
 import { checkRateLimit, clientIpFromHeaders } from "@/lib/rate-limit";
 import { createSupabaseAdminClient } from "@/lib/supabase/admin";
-import { isSpamSubmission, publicFormKeys } from "@/lib/form-abuse";
+import { hasCampaignShortLink, isSpamSubmission, publicFormKeys } from "@/lib/form-abuse";
 
 const contactSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -25,6 +25,18 @@ const shootRequestSchema = z.object({
   preferred_end_at: z.string().trim().min(1),
   message: z.string().trim().max(2000).optional().or(z.literal(""))
 });
+
+async function screenSubmission(input: { name: string; email: string; message?: string }, honeypot: FormDataEntryValue | null) {
+  if (isSpamSubmission(input, honeypot)) return "sent";
+  if (hasCampaignShortLink(input.message ?? "")) return "short-link";
+  try {
+    const verification = await checkBotId({ advancedOptions: { checkLevel: "basic" } });
+    return verification.isBot ? "verification" : null;
+  } catch {
+    console.error("Public form browser verification unavailable");
+    return "verification";
+  }
+}
 
 function isValidDateRange(start: string, end: string) {
   const startTime = Date.parse(start);
@@ -66,9 +78,8 @@ export async function submitShootRequestAction(formData: FormData) {
     redirect("/book?shoot=error#request");
   }
 
-  if (isSpamSubmission(payload.data, formData.get("website_url"))) {
-    redirect("/book?shoot=sent#request");
-  }
+  const notice = await screenSubmission(payload.data, formData.get("website_url"));
+  if (notice) redirect(`/book?shoot=${notice}#request`);
 
   const overlap = await hasAcceptedShootOverlap(
     payload.data.preferred_start_at,
@@ -119,18 +130,6 @@ export async function submitShootRequestAction(formData: FormData) {
     redirect("/book?shoot=error#request");
   }
 
-  await sendShootRequestEmails({
-    name: payload.data.name,
-    email: payload.data.email.toLowerCase(),
-    phone: payload.data.phone || null,
-    shootType: payload.data.shoot_type,
-    location: payload.data.location || null,
-    start: payload.data.preferred_start_at,
-    end: payload.data.preferred_end_at,
-    message: payload.data.message || null,
-    ipAddress: ipAddress === "unknown" ? null : ipAddress
-  });
-
   redirect("/book?shoot=sent#request");
 }
 
@@ -146,9 +145,8 @@ export async function submitContactAction(formData: FormData) {
     redirect("/?contact=error#inquiries");
   }
 
-  if (isSpamSubmission(payload.data, formData.get("website_url"))) {
-    redirect("/?contact=sent#inquiries");
-  }
+  const notice = await screenSubmission(payload.data, formData.get("website_url"));
+  if (notice) redirect(`/?contact=${notice}#inquiries`);
 
   const requestHeaders = await headers();
   const ipAddress = clientIpFromHeaders(requestHeaders);
@@ -180,14 +178,6 @@ export async function submitContactAction(formData: FormData) {
   if (error) {
     redirect("/?contact=error#inquiries");
   }
-
-  await sendContactEmails({
-    name: payload.data.name,
-    email: payload.data.email.toLowerCase(),
-    phone: payload.data.phone || null,
-    message: payload.data.message,
-    ipAddress: ipAddress === "unknown" ? null : ipAddress
-  });
 
   redirect("/?contact=sent#inquiries");
 }

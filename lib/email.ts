@@ -16,6 +16,7 @@ type EmailResult = {
   sent: number;
   failed: number;
   skipped: boolean;
+  quota?: "daily" | "monthly";
 };
 
 type InvoiceEmailInput = {
@@ -38,26 +39,6 @@ type InvoiceEmailInput = {
   accountName?: string | null;
   bsb?: string | null;
   accountNumber?: string | null;
-};
-
-type ContactEmailInput = {
-  name: string;
-  email: string;
-  phone?: string | null;
-  message: string;
-  ipAddress?: string | null;
-};
-
-type ShootEmailInput = {
-  name: string;
-  email: string;
-  phone?: string | null;
-  shootType: string;
-  location?: string | null;
-  start: string;
-  end: string;
-  message?: string | null;
-  ipAddress?: string | null;
 };
 
 type AlbumReadyInput = {
@@ -139,10 +120,6 @@ function escapeHtml(value: string) {
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#039;");
-}
-
-function nl2br(value: string) {
-  return escapeHtml(value).replace(/\n/g, "<br />");
 }
 
 function formatWhen(value: string) {
@@ -293,6 +270,17 @@ function emailShell(
 </html>`;
 }
 
+function exhaustedQuota(status: number, detail: string): EmailResult["quota"] {
+  if (status !== 429) return;
+  try {
+    const name = JSON.parse(detail)?.name;
+    if (name === "monthly_quota_exceeded") return "monthly";
+    if (name === "daily_quota_exceeded") return "daily";
+  } catch {
+    // Some provider failures return plain text.
+  }
+}
+
 async function sendEmail(payload: EmailPayload): Promise<EmailResult> {
   const config = emailConfig();
   const recipients = Array.isArray(payload.to)
@@ -355,7 +343,7 @@ async function sendEmail(payload: EmailPayload): Promise<EmailResult> {
       providerStatus: response.status,
       message: detail.slice(0, 1000),
     });
-    return { sent: 0, failed: recipients.length, skipped: false };
+    return { sent: 0, failed: recipients.length, skipped: false, quota: exhaustedQuota(response.status, detail) };
   }
 
   const accepted = await response.json().catch(() => null) as { id?: string } | null;
@@ -380,109 +368,6 @@ function mergeResults(results: EmailResult[]): EmailResult {
     }),
     { sent: 0, failed: 0, skipped: true },
   );
-}
-
-export async function sendContactEmails(input: ContactEmailInput) {
-  const config = emailConfig();
-  const rows: Array<[string, string | null | undefined]> = [
-    ["Name", input.name],
-    ["Email", input.email],
-    ["Phone", input.phone],
-    ["IP", input.ipAddress],
-  ];
-  const message = input.message.trim();
-
-  const admin = await sendEmail({
-    to: config.adminEmail,
-    replyTo: input.email,
-    subject: `New contact message from ${input.name}`,
-    event: {
-      type: "contact.admin",
-      relatedType: "contact",
-      metadata: { name: input.name, reply_to: input.email },
-    },
-    text: `${textRows(rows)}\n\nMessage:\n${message}`,
-    html: emailShell(
-      "New contact message",
-      "A new message came through the rxncor.studio contact form.",
-      `<table style="width:100%;border-collapse:collapse;border:1px solid #ddd6c8;">${htmlRows(rows)}</table>
-       <div style="margin-top:18px;padding:16px;border:1px solid #ddd6c8;background:#f8f5ef;color:#11100e;line-height:1.55;">${nl2br(message)}</div>`,
-    ),
-  });
-
-  const client = await sendEmail({
-    to: input.email,
-    subject: "Message received - rxncor.studio",
-    event: {
-      type: "contact.client_confirmation",
-      relatedType: "contact",
-      metadata: { name: input.name },
-    },
-    text: `Hi ${input.name},\n\nThanks for reaching out. I received your message and will reply as soon as I can.\n\nYour message:\n${message}\n\n- Malindu`,
-    html: emailShell(
-      "Message received",
-      `Hi ${input.name}, thanks for reaching out. I received your message and will reply as soon as I can.`,
-      `<div style="padding:16px;border:1px solid #ddd6c8;background:#f8f5ef;color:#11100e;line-height:1.55;">${nl2br(message)}</div>`,
-    ),
-  });
-
-  return mergeResults([admin, client]);
-}
-
-export async function sendShootRequestEmails(input: ShootEmailInput) {
-  const config = emailConfig();
-  const rows: Array<[string, string | null | undefined]> = [
-    ["Name", input.name],
-    ["Email", input.email],
-    ["Phone", input.phone],
-    ["Shoot type", input.shootType],
-    ["Location", input.location],
-    ["Start", formatWhen(input.start)],
-    ["Finish", formatWhen(input.end)],
-    ["IP", input.ipAddress],
-  ];
-  const message = input.message?.trim() || "No extra message.";
-
-  const admin = await sendEmail({
-    to: config.adminEmail,
-    replyTo: input.email,
-    subject: `New shoot request from ${input.name}`,
-    event: {
-      type: "shoot_request.admin",
-      relatedType: "shoot_request",
-      metadata: {
-        name: input.name,
-        shoot_type: input.shootType,
-        reply_to: input.email,
-      },
-    },
-    text: `${textRows(rows)}\n\nMessage:\n${message}`,
-    html: emailShell(
-      "New shoot request",
-      "A new shoot request came through the booking form.",
-      `<table style="width:100%;border-collapse:collapse;border:1px solid #ddd6c8;">${htmlRows(rows)}</table>
-       <div style="margin-top:18px;padding:16px;border:1px solid #ddd6c8;background:#f8f5ef;color:#11100e;line-height:1.55;">${nl2br(message)}</div>`,
-      { href: `${siteConfig.url}/rxncor-admin`, label: "Open admin" },
-    ),
-  });
-
-  const client = await sendEmail({
-    to: input.email,
-    subject: "Shoot request received - rxncor.studio",
-    event: {
-      type: "shoot_request.client_confirmation",
-      relatedType: "shoot_request",
-      metadata: { name: input.name, shoot_type: input.shootType },
-    },
-    text: `Hi ${input.name},\n\nI received your shoot request and will confirm availability soon.\n\nShoot: ${input.shootType}\nStart: ${formatWhen(input.start)}\nFinish: ${formatWhen(input.end)}\n\n- Malindu`,
-    html: emailShell(
-      "Shoot request received",
-      `Hi ${input.name}, I received your shoot request and will confirm availability soon.`,
-      `<table style="width:100%;border-collapse:collapse;border:1px solid #ddd6c8;">${htmlRows(rows.slice(3, 7))}</table>`,
-    ),
-  });
-
-  return mergeResults([admin, client]);
 }
 
 export async function sendShootStatusEmail(input: ShootStatusInput) {

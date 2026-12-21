@@ -15,17 +15,27 @@ const privateHeaders = {
   "Referrer-Policy": "no-referrer",
 };
 
-export async function GET(_request: Request, { params }: { params: Promise<{ token: string }> }) {
+export async function GET(request: Request, { params }: { params: Promise<{ token: string }> }) {
   const { token } = await params;
+  const query = new URL(request.url).searchParams;
+  const manualCopy = query.get("delivery") === "manual";
   try {
     const document = await readClientInvoice(token);
-    if (!document) return new Response("Document not found.", { status: 404, headers: privateHeaders });
+    if (!document || (manualCopy && !document.isAdmin)) {
+      return new Response("Document not found.", { status: 404, headers: privateHeaders });
+    }
     const { db, invoice } = document;
+    if (manualCopy && (invoice.status === "void" || invoice.updated_at !== query.get("version"))) {
+      return new Response("The document has changed. Refresh Billing before downloading a client PDF.", { status: 409, headers: privateHeaders });
+    }
     const [items, ledger] = await Promise.all([readInvoiceItems(db, invoice.id), readInvoiceLedger(db, invoice.id)]);
     if (ledger.error) throw new Error("Invoice ledger is temporarily unavailable.");
     const previewHost = process.env.VERCEL_BRANCH_URL || process.env.VERCEL_URL;
     const base = process.env.VERCEL_ENV === "preview" && previewHost ? `https://${previewHost}` : siteConfig.url;
-    const pdf = await createInvoicePdf({ invoice, items, events: ledger.data || [], invoiceUrl: `${base}/invoice/${token}` });
+    const pdf = await createInvoicePdf({
+      invoice: manualCopy && invoice.status === "draft" ? { ...invoice, status: "sent" } : invoice,
+      items, events: ledger.data || [], invoiceUrl: `${base}/invoice/${token}`,
+    });
     return new Response(new Uint8Array(pdf.bytes), {
       headers: {
         ...privateHeaders,

@@ -3,6 +3,7 @@ import type { InvoiceItemInput, InvoiceRecord } from "@/lib/invoices";
 
 export type InvoiceDocument = InvoiceRecord & {
   public_token: string;
+  updated_at: string;
   issue_date: string;
   client_name: string;
   client_email: string;

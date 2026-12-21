@@ -351,7 +351,7 @@ export async function convertEstimateAction(formData: FormData) {
   redirect(`/admin/invoices?invoice=${created.id}&notice=converted`);
 }
 
-const statusActionSchema = z.enum(["send", "resend", "reminder", "void", "reopen", "delete"]);
+const statusActionSchema = z.enum(["send", "resend", "reminder", "manual-sent", "void", "reopen", "delete"]);
 
 export async function invoiceStatusAction(formData: FormData) {
   const supabase = await admin();
@@ -364,6 +364,20 @@ export async function invoiceStatusAction(formData: FormData) {
   const kind = billingDocumentKind(invoice);
   const events = await fetchLedger(supabase, id);
   const totals = paymentTotals(invoice, events);
+
+  if (action === "manual-sent") {
+    const version = formData.get("document_version");
+    if (invoice.status !== "draft" || typeof version !== "string" || version !== invoice.updated_at) {
+      redirect(`/admin/invoices?invoice=${id}&notice=manual-stale`);
+    }
+    const now = new Date().toISOString();
+    const { data, error } = await supabase.from("invoices")
+      .update({ status: "sent", sent_at: now, updated_at: now })
+      .eq("id", id).eq("status", "draft").eq("updated_at", version)
+      .select("id").maybeSingle();
+    if (error) redirect(`/admin/invoices?invoice=${id}&notice=error`);
+    if (!data) redirect(`/admin/invoices?invoice=${id}&notice=manual-stale`);
+  }
 
   if (action === "delete") {
     if (!["draft", "void"].includes(invoice.status) || totals.paid > 0) redirect(`/admin/invoices?invoice=${id}&notice=delete-locked`);
@@ -394,6 +408,7 @@ export async function invoiceStatusAction(formData: FormData) {
 
   if (["send", "resend", "reminder"].includes(action)) {
     if (invoice.status === "void") redirect(`/admin/invoices?invoice=${id}&notice=send-locked`);
+    if (action === "send" && invoice.status !== "draft") redirect(`/admin/invoices?invoice=${id}&notice=already-issued`);
     if (action === "reminder" && (kind !== "invoice" || invoice.status !== "sent" || totals.balance === 0)) redirect(`/admin/invoices?invoice=${id}&notice=send-locked`);
     const previewHost = process.env.VERCEL_BRANCH_URL || process.env.VERCEL_URL;
     const base = process.env.VERCEL_ENV === "preview" && previewHost ? `https://${previewHost}` : siteConfig.url;
@@ -433,12 +448,21 @@ export async function invoiceStatusAction(formData: FormData) {
       bsb: kind === "invoice" ? invoice.payment_snapshot?.bsb : null,
       accountNumber: kind === "invoice" ? invoice.payment_snapshot?.account_number : null,
     });
-    if (result.sent < 1) redirect(`/admin/invoices?invoice=${id}&notice=email-error`);
-    const { error } = await supabase.from("invoices").update({ status: invoice.status === "paid" ? "paid" : "sent", sent_at: new Date().toISOString(), updated_at: new Date().toISOString() }).eq("id", id);
-    if (error) redirect(`/admin/invoices?invoice=${id}&notice=email-status-error`);
+    if (result.sent < 1) {
+      const notice = result.quota ? `email-${result.quota}-quota` : "email-error";
+      redirect(`/admin/invoices?invoice=${id}&notice=${notice}#manual-delivery`);
+    }
+    const now = new Date().toISOString();
+    const { data: updated, error } = await supabase.from("invoices")
+      .update({ status: invoice.status === "paid" ? "paid" : "sent", sent_at: now, updated_at: now })
+      .eq("id", id).eq("status", invoice.status).eq("updated_at", invoice.updated_at).select("id").maybeSingle();
+    if (error || !updated) redirect(`/admin/invoices?invoice=${id}&notice=email-status-error`);
   }
 
-  await logAdminAudit(supabase, { action: `${kind}.${action}`, entityType: "invoice", entityId: id, summary: `${action} ${invoice.invoice_number}` });
+  const summary = action === "manual-sent"
+    ? `Admin confirmed manual delivery of ${invoice.invoice_number}`
+    : `${action} ${invoice.invoice_number}`;
+  await logAdminAudit(supabase, { action: `${kind}.${action}`, entityType: "invoice", entityId: id, summary });
   revalidatePath("/admin/invoices");
   revalidatePath(`/invoice/${invoice.public_token}`);
   redirect(`/admin/invoices?invoice=${id}&notice=${action}`);

@@ -17,8 +17,9 @@ root domain.
 
 ## What The App Sends
 
-- Contact form: email to Malindu, confirmation to sender.
-- Shoot request form: email to Malindu, confirmation to requester.
+- The contact and booking forms show an on-screen receipt. Read submissions in Admin under **Inquiries** or **Shoot requests**. These forms send no email.
+- Both forms use Vercel BotID Basic, the honeypot and the existing database rate limits. Visitors using a TinyURL are asked for the original link.
+- Billing sends PDFs through Resend. If the provider reaches its quota, open the document in Billing and select **Download client PDF** under **Send from my email**. Attach it in your preferred mail app. For a draft, select **Mark as sent** after delivery to activate its client link.
 - Admin shoot request update: optional email when you tick "Email client this
   status update".
 - Admin album manager: "Email clients" sends the gallery link to assigned
@@ -51,8 +52,8 @@ ADMIN_NOTIFICATION_EMAIL=malinduhasith@gmail.com
 
 ## Test Checklist
 
-1. Submit the contact form with your own email.
-2. Submit a shoot request with your own email.
+1. Verify a contact form submission appears in the admin inbox with no email event.
+2. Verify a shoot request appears in admin with no email event.
 3. In admin, assign a client with an email to an album.
 4. Click "Email clients" in the album manager.
 5. Upload one small photo set and confirm the admin upload summary arrives.
