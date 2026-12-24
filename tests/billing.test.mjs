@@ -35,6 +35,22 @@ test("reversal restores balance without losing payment history", () => {
 test("legacy paid documents remain settled without a ledger", () => {
   assert.equal(billing.paymentTotals({ ...invoice, status: "paid" }, []).balance, 0);
 });
+
+test("amended invoices carry legacy payments forward alongside new payment events", () => {
+  const olderPaid = { ...invoice, status: "sent", total_cents: 12000, opening_paid_cents: 10000 };
+  assert.equal(billing.paymentTotals(olderPaid, []).balance, 2000);
+  const paidAgain = { ...payment, metadata: { ...payment.metadata, amount_cents: 500 } };
+  assert.equal(billing.paymentTotals(olderPaid, [paidAgain]).balance, 1500);
+  assert.equal(billing.documentDisplayStatus(olderPaid, [paidAgain]), "part-paid");
+});
+
+test("issued invoices can be amended and every revised document has a distinct label", () => {
+  for (const status of ["sent", "paid"]) assert.equal(billing.canAmendInvoice({ status }), true);
+  for (const status of ["draft", "void"]) assert.equal(billing.canAmendInvoice({ status }), false);
+  assert.equal(billing.canAmendInvoice({ status: "sent", issuer_snapshot: { billing: { document_kind: "estimate" } } }), false);
+  assert.equal(billing.invoiceVersionLabel({ invoice_number: "RX-1" }), "RX-1");
+  assert.equal(billing.invoiceVersionLabel({ invoice_number: "RX-1", revision: 2 }), "RX-1 · Revision 2");
+});
 test("void status overrides an old estimate acceptance", () => {
   assert.equal(billing.documentDisplayStatus({ ...invoice, status: "void", issuer_snapshot: { billing: { document_kind: "estimate" } } }, [event("accept", "estimate.accepted", {})]), "void");
 });

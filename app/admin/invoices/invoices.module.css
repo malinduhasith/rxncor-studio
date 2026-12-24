@@ -270,6 +270,11 @@
   scroll-margin-top: 5rem;
 }
 .manualDelivery h4 { margin: 0; font-size: .9rem; }
+.revisions { margin-top: 1rem; padding: .85rem 1rem; border: 1px solid #d9dee7; border-radius: .5rem; }
+.revisions summary { font-weight: 650; cursor: pointer; }
+.revisions > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: .4rem 1rem; margin-top: .6rem; }
+.revisions a { display: inline-flex; align-items: center; gap: .35rem; }
+.revisions span { font-size: .8rem; color: #4f5b6e; overflow-wrap: anywhere; }
 .manualDelivery p { margin: 0; color: #4f5b6e; font-size: .8rem; }
 .manualDelivery .deliveryNotice { color: #8a351a; font-weight: 650; }
 .manualDelivery .invoiceActions { justify-content: flex-start; padding: 0; background: transparent; }

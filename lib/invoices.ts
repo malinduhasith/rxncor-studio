@@ -34,6 +34,8 @@ export type InvoiceRecord = {
   status: InvoiceStatus;
   due_date: string;
   total_cents: number;
+  revision?: number;
+  opening_paid_cents?: number;
   issuer_snapshot?: unknown;
 };
 
@@ -90,6 +92,14 @@ export function billingDocumentKind(invoice: { issuer_snapshot?: unknown }): Bil
   return snapshotValue<BillingDocumentKind>(invoice, "document_kind", "invoice") === "estimate"
     ? "estimate"
     : "invoice";
+}
+
+export function canAmendInvoice(invoice: Pick<InvoiceRecord, "status" | "issuer_snapshot">) {
+  return billingDocumentKind(invoice) === "invoice" && (invoice.status === "sent" || invoice.status === "paid");
+}
+
+export function invoiceVersionLabel(invoice: { invoice_number: string; revision?: number }) {
+  return invoice.revision ? `${invoice.invoice_number} · Revision ${invoice.revision}` : invoice.invoice_number;
 }
 
 export function invoiceTotals(
@@ -162,7 +172,7 @@ export function paymentEntries(events: InvoiceLedgerEvent[]): PaymentEntry[] {
 }
 
 export function paymentTotals(
-  invoice: { total_cents: number; status: InvoiceStatus },
+  invoice: { total_cents: number; status: InvoiceStatus; opening_paid_cents?: number },
   events: InvoiceLedgerEvent[],
 ) {
   const entries = paymentEntries(events);
@@ -170,11 +180,8 @@ export function paymentTotals(
     .filter((entry) => !entry.reversed)
     .reduce((sum, entry) => sum + entry.amountCents, 0);
   const hasLedger = entries.length > 0;
-  const paid = hasLedger
-    ? Math.min(invoice.total_cents, ledgerPaid)
-    : invoice.status === "paid"
-      ? invoice.total_cents
-      : 0;
+  const opening = invoice.opening_paid_cents || (!hasLedger && invoice.status === "paid" ? invoice.total_cents : 0);
+  const paid = Math.min(invoice.total_cents, opening + ledgerPaid);
   return {
     paid,
     balance: Math.max(0, invoice.total_cents - paid),

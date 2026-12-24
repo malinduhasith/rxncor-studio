@@ -24,7 +24,7 @@ export type InvoiceDocumentItem = InvoiceItemInput & {
   line_total_cents: number;
 };
 
-export async function readInvoiceItems(db: SupabaseClient, invoiceId: string) {
+export async function readInvoiceItems(db: SupabaseClient, invoiceId: string, expectedVersion?: string) {
   const items: InvoiceDocumentItem[] = [];
   const pageSize = 500;
   for (let offset = 0; ; offset += pageSize) {
@@ -33,6 +33,12 @@ export async function readInvoiceItems(db: SupabaseClient, invoiceId: string) {
       .range(offset, offset + pageSize - 1);
     if (error) throw new Error("Invoice items are temporarily unavailable.");
     items.push(...(data as InvoiceDocumentItem[]));
-    if (data.length < pageSize) return items;
+    if (data.length < pageSize) break;
   }
+  if (expectedVersion) {
+    const { data, error } = await db.from("invoices").select("id").eq("id", invoiceId)
+      .eq("updated_at", expectedVersion).maybeSingle();
+    if (error || !data) throw new Error("The billing document changed. Refresh to load the latest version.");
+  }
+  return items;
 }

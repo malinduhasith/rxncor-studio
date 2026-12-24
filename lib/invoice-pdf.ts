@@ -2,14 +2,14 @@ import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import PDFDocument from "pdfkit";
-import { aud, billingDocumentKind, estimateDecision, paymentTotals, snapshotValue, type InvoiceLedgerEvent } from "@/lib/invoices";
+import { aud, billingDocumentKind, estimateDecision, invoiceVersionLabel, paymentTotals, snapshotValue, type InvoiceLedgerEvent } from "@/lib/invoices";
 import type { InvoiceDocument, InvoiceDocumentItem } from "@/lib/invoice-document";
 
 type PdfInput = {
   invoice: InvoiceDocument;
   items: InvoiceDocumentItem[];
   events: InvoiceLedgerEvent[];
-  invoiceUrl: string;
+  invoiceUrl: string | null;
 };
 
 export type InvoicePdf = { filename: string; bytes: Buffer };
@@ -32,10 +32,10 @@ function date(value: string) {
   }).format(parsed);
 }
 
-export function invoicePdfFilename(invoice: Pick<InvoiceDocument, "invoice_number" | "status">) {
+export function invoicePdfFilename(invoice: Pick<InvoiceDocument, "invoice_number" | "status" | "revision">) {
   const number = invoice.invoice_number.replace(/[^a-zA-Z0-9_-]+/g, "-").slice(0, 100) || "invoice";
   const suffix = invoice.status === "draft" || invoice.status === "void" ? `-${invoice.status}` : "";
-  return `${number}${suffix}.pdf`;
+  return `${number}${invoice.revision ? `-rev-${invoice.revision}` : ""}${suffix}.pdf`;
 }
 
 export async function createInvoicePdf({ invoice, items, events, invoiceUrl }: PdfInput): Promise<InvoicePdf> {
@@ -48,6 +48,7 @@ export async function createInvoicePdf({ invoice, items, events, invoiceUrl }: P
   const payment = invoice.payment_snapshot || {};
   const isEstimate = billingDocumentKind(invoice) === "estimate";
   const label = isEstimate ? "Estimate" : invoice.gst_cents > 0 && issuer.abn ? "Tax invoice" : "Invoice";
+  const versionLabel = invoiceVersionLabel(invoice);
   const totals = paymentTotals(invoice, events);
   const decision = isEstimate ? estimateDecision(events) : null;
   const discount = snapshotValue<number>(invoice, "discount_cents", 0);
@@ -67,7 +68,7 @@ export async function createInvoicePdf({ invoice, items, events, invoiceUrl }: P
       printing: "highResolution", modifying: false, copying: true,
       annotating: false, fillingForms: false, contentAccessibility: true, documentAssembly: false,
     },
-    info: { Title: `${label} ${invoice.invoice_number}`, Author: businessName, Subject: text(invoice.project_title) || label, Creator: "RXNCOR Studio" },
+    info: { Title: `${label} ${versionLabel}`, Author: businessName, Subject: text(invoice.project_title) || label, Creator: "RXNCOR Studio" },
   });
   doc.registerFont("Regular", fonts.regular).registerFont("Bold", fonts.bold);
   const chunks: Buffer[] = [];
@@ -96,7 +97,7 @@ export async function createInvoicePdf({ invoice, items, events, invoiceUrl }: P
     write(first ? label : `${label} · ${invoice.invoice_number}`, left + 230, 44, width - 230, first ? 23 : 10, true, ink, "right");
     if (first) {
       write("PHOTO / VIDEO / PRODUCTION", left, 78, 250, 7.5, true, muted);
-      write(invoice.invoice_number, left + 270, 79, width - 270, 10, true, muted, "right");
+      write(versionLabel, left + 235, 79, width - 235, 10, true, muted, "right");
     }
     rule(first ? 104 : 69);
     y = first ? 123 : 88;
@@ -247,9 +248,10 @@ export async function createInvoicePdf({ invoice, items, events, invoiceUrl }: P
       doc.switchToPage(index);
       const footerY = doc.page.height - 55;
       rule(footerY - 12);
-      write(`${invoice.invoice_number}${invoice.status === "draft" || invoice.status === "void" ? ` · ${invoice.status.toUpperCase()}` : ""} · All amounts in AUD`, left, footerY, width - 100, 7, false, muted);
+      write(`${versionLabel}${invoice.status === "draft" || invoice.status === "void" ? ` · ${invoice.status.toUpperCase()}` : ""} · All amounts in AUD`, left, footerY, width - 100, 7, false, muted);
       write(`Page ${index + 1} of ${pages.count}`, left + width - 90, footerY, 90, 7, false, muted, "right");
-      doc.font("Regular").fontSize(7).fillColor(accent).text("View secure document online", left, footerY + 14, { lineBreak: false, link: invoiceUrl });
+      if (invoiceUrl) doc.font("Regular").fontSize(7).fillColor(accent).text("View secure document online", left, footerY + 14, { lineBreak: false, link: invoiceUrl });
+      else write("Archived copy · superseded", left, footerY + 14, width, 7, false, muted);
     }
     doc.end();
     return { filename: invoicePdfFilename(invoice), bytes: await completed };

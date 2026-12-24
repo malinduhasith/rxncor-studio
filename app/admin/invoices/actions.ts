@@ -219,58 +219,22 @@ export async function updateInvoiceAction(formData: FormData) {
   const id = String(formData.get("invoice_id") || "");
   if (!z.string().uuid().safeParse(id).success) redirect("/admin/invoices?notice=invalid");
   const input = parseDocument(formData);
-  const [{ data: current }, { data: oldItems }] = await Promise.all([
-    supabase.from("invoices").select("*").eq("id", id).maybeSingle(),
-    supabase.from("invoice_items").select("*").eq("invoice_id", id).order("sort_order"),
-  ]);
-  if (!current) redirect("/admin/invoices?notice=missing");
-  if (current.status !== "draft") redirect(`/admin/invoices?invoice=${id}&notice=edit-locked`);
-  if (billingDocumentKind(current) !== input.document_kind) redirect(`/admin/invoices?invoice=${id}&notice=type-locked`);
-  const totals = invoiceTotals(input.items, input.gst_rate, input.discount_kind, input.discount_value);
-  const previousIssuer = asRecord(current.issuer_snapshot);
-  const base = persistedDocumentFields(input);
-  const update = {
-    ...base,
-    subtotal_cents: totals.subtotal,
-    gst_cents: totals.gst,
-    total_cents: totals.total,
-    issuer_snapshot: { ...previousIssuer, billing: billingMetadata(input, totals) },
-    updated_at: new Date().toISOString(),
-  };
-  const { error: updateError } = await supabase.from("invoices").update(update).eq("id", id);
-  if (updateError) redirect(`/admin/invoices?invoice=${id}&notice=error`);
-  const { error: deleteError } = await supabase.from("invoice_items").delete().eq("invoice_id", id);
-  const { error: itemError } = deleteError
-    ? { error: deleteError }
-    : await supabase.from("invoice_items").insert(invoiceRows(id, input.items));
-  if (itemError) {
-    const restore = {
-      client_id: current.client_id,
-      client_name: current.client_name,
-      client_email: current.client_email,
-      client_phone: current.client_phone,
-      client_address: current.client_address,
-      project_title: current.project_title,
-      issue_date: current.issue_date,
-      due_date: current.due_date,
-      gst_rate: current.gst_rate,
-      notes: current.notes,
-      terms: current.terms,
-      subtotal_cents: current.subtotal_cents,
-      gst_cents: current.gst_cents,
-      total_cents: current.total_cents,
-      issuer_snapshot: current.issuer_snapshot,
-      updated_at: current.updated_at,
-    };
-    await supabase.from("invoices").update(restore).eq("id", id);
-    await supabase.from("invoice_items").delete().eq("invoice_id", id);
-    if (oldItems?.length) await supabase.from("invoice_items").insert(oldItems);
-    redirect(`/admin/invoices?invoice=${id}&notice=error`);
+  const version = String(formData.get("document_version") || "");
+  const mode = formData.get("edit_mode");
+  if (!version || (mode !== "draft" && mode !== "amend")) {
+    redirect(`/admin/invoices?invoice=${id}&notice=edit-stale`);
   }
-  await logAdminAudit(supabase, { action: `${input.document_kind}.update`, entityType: "invoice", entityId: id, summary: `Updated ${current.invoice_number}` });
+  const totals = invoiceTotals(input.items, input.gst_rate, input.discount_kind, input.discount_value);
+  const { data: notice, error } = await supabase.rpc("save_invoice_document", {
+    p_id: id, p_version: version, p_mode: mode,
+    p_fields: { ...persistedDocumentFields(input), subtotal_cents: totals.subtotal, gst_cents: totals.gst, total_cents: totals.total },
+    p_billing: billingMetadata(input, totals), p_items: invoiceRows(id, input.items),
+    p_note: String(formData.get("amendment_note") || "").trim().slice(0, 320),
+  });
+  if (error || !notice) redirect(`/admin/invoices?invoice=${id}&notice=error`);
   revalidatePath("/admin/invoices");
-  revalidatePath(`/invoice/${current.public_token}`);
-  redirect(`/admin/invoices?invoice=${id}&notice=updated`);
+  revalidatePath("/invoice/[token]", "page");
+  redirect(`/admin/invoices?invoice=${id}&notice=${notice}`);
 }
 
 async function copyDocument(supabase: ReturnType<typeof createSupabaseAdminClient>, sourceId: string, kind: BillingDocumentKind) {
@@ -351,7 +315,7 @@ export async function convertEstimateAction(formData: FormData) {
   redirect(`/admin/invoices?invoice=${created.id}&notice=converted`);
 }
 
-const statusActionSchema = z.enum(["send", "resend", "reminder", "manual-sent", "void", "reopen", "delete"]);
+const statusActionSchema = z.enum(["send", "resend", "reminder", "manual-sent", "revision-delivered", "void", "reopen", "delete"]);
 
 export async function invoiceStatusAction(formData: FormData) {
   const supabase = await admin();
@@ -362,6 +326,15 @@ export async function invoiceStatusAction(formData: FormData) {
   const { data: invoice } = await supabase.from("invoices").select("*").eq("id", id).maybeSingle();
   if (!invoice) redirect("/admin/invoices?notice=missing");
   const kind = billingDocumentKind(invoice);
+  const displayedVersion = formData.get("document_version");
+  const stale = typeof displayedVersion === "string" && displayedVersion !== invoice.updated_at;
+  if (action === "revision-delivered") {
+    if (!displayedVersion || stale) redirect(`/admin/invoices?invoice=${id}&notice=action-stale`);
+    const { data: notice, error } = await supabase.rpc("confirm_invoice_revision_delivery", { p_id: id, p_version: displayedVersion });
+    if (error || !notice) redirect(`/admin/invoices?invoice=${id}&notice=error`);
+    revalidatePath("/admin/invoices");
+    redirect(`/admin/invoices?invoice=${id}&notice=${notice}`);
+  }
   const events = await fetchLedger(supabase, id);
   const totals = paymentTotals(invoice, events);
 
@@ -380,27 +353,39 @@ export async function invoiceStatusAction(formData: FormData) {
   }
 
   if (action === "delete") {
+    if (stale) redirect(`/admin/invoices?invoice=${id}&notice=action-stale`);
+    if (invoice.revision > 0) redirect(`/admin/invoices?invoice=${id}&notice=revision-history`);
     if (!["draft", "void"].includes(invoice.status) || totals.paid > 0) redirect(`/admin/invoices?invoice=${id}&notice=delete-locked`);
-    const { error } = await supabase.from("invoices").delete().eq("id", id);
+    const { data, error } = await supabase.from("invoices").delete().eq("id", id)
+      .eq("updated_at", invoice.updated_at).select("id").maybeSingle();
     if (error) redirect(`/admin/invoices?invoice=${id}&notice=error`);
+    if (!data) redirect(`/admin/invoices?invoice=${id}&notice=action-stale`);
     await logAdminAudit(supabase, { action: `${kind}.delete`, entityType: "invoice", entityId: id, summary: `Deleted ${invoice.invoice_number}` });
     redirect("/admin/invoices?notice=deleted");
   }
 
   if (action === "void") {
+    if (stale) redirect(`/admin/invoices?invoice=${id}&notice=action-stale`);
     if (invoice.status === "paid" || totals.paid > 0) redirect(`/admin/invoices?invoice=${id}&notice=void-payment`);
-    const { error } = await supabase.from("invoices").update({ status: "void", updated_at: new Date().toISOString() }).eq("id", id);
+    const { data, error } = await supabase.from("invoices").update({ status: "void", updated_at: new Date().toISOString() })
+      .eq("id", id).eq("updated_at", invoice.updated_at).select("id").maybeSingle();
     if (error) redirect(`/admin/invoices?invoice=${id}&notice=error`);
+    if (!data) redirect(`/admin/invoices?invoice=${id}&notice=action-stale`);
   }
 
   if (action === "reopen") {
+    if (stale) redirect(`/admin/invoices?invoice=${id}&notice=action-stale`);
     if (invoice.status !== "void") redirect(`/admin/invoices?invoice=${id}&notice=invalid`);
-    const { error } = await supabase.from("invoices").update({ status: "draft", sent_at: null, paid_at: null, updated_at: new Date().toISOString() }).eq("id", id);
+    const now = new Date().toISOString();
+    const { data, error } = await supabase.from("invoices").update({ status: "draft", sent_at: null, paid_at: null, updated_at: now })
+      .eq("id", id).eq("updated_at", invoice.updated_at).select("id").maybeSingle();
     if (error) redirect(`/admin/invoices?invoice=${id}&notice=error`);
+    if (!data) redirect(`/admin/invoices?invoice=${id}&notice=action-stale`);
     if (kind === "estimate") {
       const logged = await insertLedgerEvent(supabase, { action: "estimate.reopen", entityId: id, summary: `Reopened ${invoice.invoice_number}`, metadata: {} });
       if (!logged) {
-        await supabase.from("invoices").update({ status: invoice.status, sent_at: invoice.sent_at, paid_at: invoice.paid_at, updated_at: invoice.updated_at }).eq("id", id);
+        await supabase.from("invoices").update({ status: invoice.status, sent_at: invoice.sent_at, paid_at: invoice.paid_at, updated_at: invoice.updated_at })
+          .eq("id", id).eq("updated_at", now);
         redirect(`/admin/invoices?invoice=${id}&notice=ledger-error`);
       }
     }
@@ -409,6 +394,7 @@ export async function invoiceStatusAction(formData: FormData) {
   if (["send", "resend", "reminder"].includes(action)) {
     if (invoice.status === "void") redirect(`/admin/invoices?invoice=${id}&notice=send-locked`);
     if (action === "send" && invoice.status !== "draft") redirect(`/admin/invoices?invoice=${id}&notice=already-issued`);
+    if (stale) redirect(`/admin/invoices?invoice=${id}&notice=action-stale`);
     if (action === "reminder" && (kind !== "invoice" || invoice.status !== "sent" || totals.balance === 0)) redirect(`/admin/invoices?invoice=${id}&notice=send-locked`);
     const previewHost = process.env.VERCEL_BRANCH_URL || process.env.VERCEL_URL;
     const base = process.env.VERCEL_ENV === "preview" && previewHost ? `https://${previewHost}` : siteConfig.url;
@@ -416,7 +402,7 @@ export async function invoiceStatusAction(formData: FormData) {
     const invoiceUrl = `${base}/invoice/${invoice.public_token}`;
     const pdf = await (async () => {
       try {
-        const items = await readInvoiceItems(supabase, id);
+        const items = await readInvoiceItems(supabase, id, invoice.updated_at);
         return await createInvoicePdf({
           invoice: { ...invoice, status: invoice.status === "draft" ? "sent" : invoice.status },
           items, events, invoiceUrl,
@@ -432,6 +418,7 @@ export async function invoiceStatusAction(formData: FormData) {
       deliveryKind: action === "reminder" ? "reminder" : action === "resend" ? "resend" : "send",
       invoiceId: id,
       invoiceNumber: invoice.invoice_number,
+      revision: invoice.revision,
       clientName: invoice.client_name,
       clientEmail: invoice.client_email,
       projectTitle: invoice.project_title,
@@ -454,7 +441,7 @@ export async function invoiceStatusAction(formData: FormData) {
     }
     const now = new Date().toISOString();
     const { data: updated, error } = await supabase.from("invoices")
-      .update({ status: invoice.status === "paid" ? "paid" : "sent", sent_at: now, updated_at: now })
+      .update({ status: invoice.status === "paid" ? "paid" : "sent", sent_at: invoice.sent_at || now, updated_at: now })
       .eq("id", id).eq("status", invoice.status).eq("updated_at", invoice.updated_at).select("id").maybeSingle();
     if (error || !updated) redirect(`/admin/invoices?invoice=${id}&notice=email-status-error`);
   }
@@ -462,7 +449,9 @@ export async function invoiceStatusAction(formData: FormData) {
   const summary = action === "manual-sent"
     ? `Admin confirmed manual delivery of ${invoice.invoice_number}`
     : `${action} ${invoice.invoice_number}`;
-  await logAdminAudit(supabase, { action: `${kind}.${action}`, entityType: "invoice", entityId: id, summary });
+  await logAdminAudit(supabase, { action: `${kind}.${action}`, entityType: "invoice", entityId: id,
+    summary: invoice.revision ? `${summary} · Revision ${invoice.revision}` : summary,
+    metadata: invoice.revision ? { revision: invoice.revision } : undefined });
   revalidatePath("/admin/invoices");
   revalidatePath(`/invoice/${invoice.public_token}`);
   redirect(`/admin/invoices?invoice=${id}&notice=${action}`);
@@ -493,27 +482,22 @@ export async function recordPaymentAction(formData: FormData) {
   const { data: invoice } = await supabase.from("invoices").select("*").eq("id", input.invoice_id).maybeSingle();
   if (!invoice || billingDocumentKind(invoice) !== "invoice" || invoice.status === "void") redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=payment-locked`);
   const events = await fetchLedger(supabase, input.invoice_id);
+  if (formData.has("document_version") && formData.get("document_version") !== invoice.updated_at)
+    redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=payment-stale`);
   const before = paymentTotals(invoice, events);
   const amountCents = Math.round(input.amount * 100);
+  if (amountCents < 1) redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=invalid`);
   if (amountCents > before.balance) redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=payment-too-high`);
-  const paymentId = randomUUID();
-  const logged = await insertLedgerEvent(supabase, {
-    action: "invoice.payment.record",
-    entityId: input.invoice_id,
-    summary: `Recorded ${amountCents} cents for ${invoice.invoice_number}`,
-    metadata: { payment_id: paymentId, amount_cents: amountCents, method: input.method, received_on: input.received_on, reference: input.reference, note: input.note },
+  const { data: notice, error } = await supabase.rpc("commit_invoice_payment", {
+    p_id: input.invoice_id, p_version: invoice.updated_at, p_action: "invoice.payment.record",
+    p_summary: `Recorded ${amountCents} cents for ${invoice.invoice_number}`,
+    p_metadata: { payment_id: randomUUID(), amount_cents: amountCents, method: input.method, received_on: input.received_on, reference: input.reference, note: input.note },
+    p_settled: amountCents === before.balance,
   });
-  if (!logged) redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=ledger-error`);
-  const settled = amountCents === before.balance;
-  const { error } = await supabase.from("invoices").update({
-    status: settled ? "paid" : invoice.status === "draft" ? "sent" : invoice.status,
-    paid_at: settled ? new Date().toISOString() : null,
-    updated_at: new Date().toISOString(),
-  }).eq("id", input.invoice_id);
-  if (error) redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=payment-status-error`);
+  if (error || !notice) redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=ledger-error`);
   revalidatePath("/admin/invoices");
   revalidatePath(`/invoice/${invoice.public_token}`);
-  redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=payment-recorded`);
+  redirect(`/admin/invoices?invoice=${input.invoice_id}&notice=${notice}`);
 }
 
 export async function reversePaymentAction(formData: FormData) {
@@ -523,21 +507,21 @@ export async function reversePaymentAction(formData: FormData) {
   if (!z.string().uuid().safeParse(invoiceId).success || !z.string().uuid().safeParse(paymentId).success) redirect("/admin/invoices?notice=invalid");
   const { data: invoice } = await supabase.from("invoices").select("*").eq("id", invoiceId).maybeSingle();
   if (!invoice) redirect("/admin/invoices?notice=missing");
+  if (formData.has("document_version") && formData.get("document_version") !== invoice.updated_at)
+    redirect(`/admin/invoices?invoice=${invoiceId}&notice=payment-stale`);
   const events = await fetchLedger(supabase, invoiceId);
   const payment = paymentTotals(invoice, events).entries.find((entry) => entry.paymentId === paymentId && !entry.reversed);
   if (!payment) redirect(`/admin/invoices?invoice=${invoiceId}&notice=payment-missing`);
-  const logged = await insertLedgerEvent(supabase, {
-    action: "invoice.payment.reverse",
-    entityId: invoiceId,
-    summary: `Reversed payment on ${invoice.invoice_number}`,
-    metadata: { payment_id: paymentId, amount_cents: payment.amountCents, reason: String(formData.get("reason") || "Correction").slice(0, 400) },
+  const { data: notice, error } = await supabase.rpc("commit_invoice_payment", {
+    p_id: invoiceId, p_version: invoice.updated_at, p_action: "invoice.payment.reverse",
+    p_summary: `Reversed payment on ${invoice.invoice_number}`,
+    p_metadata: { payment_id: paymentId, amount_cents: payment.amountCents, reason: String(formData.get("reason") || "Correction").slice(0, 400) },
+    p_settled: false,
   });
-  if (!logged) redirect(`/admin/invoices?invoice=${invoiceId}&notice=ledger-error`);
-  const { error } = await supabase.from("invoices").update({ status: "sent", paid_at: null, updated_at: new Date().toISOString() }).eq("id", invoiceId);
-  if (error) redirect(`/admin/invoices?invoice=${invoiceId}&notice=payment-status-error`);
+  if (error || !notice) redirect(`/admin/invoices?invoice=${invoiceId}&notice=ledger-error`);
   revalidatePath("/admin/invoices");
   revalidatePath(`/invoice/${invoice.public_token}`);
-  redirect(`/admin/invoices?invoice=${invoiceId}&notice=payment-reversed`);
+  redirect(`/admin/invoices?invoice=${invoiceId}&notice=${notice}`);
 }
 
 const rateSchema = z.object({

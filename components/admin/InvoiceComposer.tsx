@@ -67,6 +67,7 @@ type InvoiceComposerProps = {
   initial: InvoiceComposerInitial;
   submitLabel?: string;
   lockDocumentKind?: boolean;
+  receivedCents?: number;
 };
 
 type Line = InvoiceComposerLine & { id: string };
@@ -94,6 +95,7 @@ export function InvoiceComposer({
   initial,
   submitLabel = "Create draft",
   lockDocumentKind = false,
+  receivedCents,
 }: InvoiceComposerProps) {
   const { pending } = useFormStatus();
   const nextLineId = useRef((initial.lines?.length ?? 0) + 1);
@@ -203,9 +205,12 @@ export function InvoiceComposer({
   };
 
   const comparisonDate = documentKind === "estimate" ? validUntil : dueOn;
+  const amending = receivedCents !== undefined;
+  const belowPayments = amending && totals.total < receivedCents;
+  const recipientChanged = amending && (clientId !== (initial.clientId ?? "") || email.trim().toLowerCase() !== initial.clientEmail?.trim().toLowerCase());
   const canSubmit =
     Boolean(name.trim() && email.trim() && issuedOn && comparisonDate) &&
-    meaningfulLines.length > 0 &&
+    meaningfulLines.length > 0 && !belowPayments &&
     new Date(comparisonDate).valueOf() >= new Date(issuedOn).valueOf();
 
   return (
@@ -302,13 +307,23 @@ export function InvoiceComposer({
           {totals.discount > 0 ? <div><dt>Discount</dt><dd>−{aud(totals.discount)}</dd></div> : null}
           <div><dt>GST ({gst}%)</dt><dd>{aud(totals.gst)}</dd></div>
           <div><dt>Total AUD</dt><dd>{aud(totals.total)}</dd></div>
+          {amending && receivedCents > 0 ? <>
+            <div><dt>Already paid</dt><dd>{aud(receivedCents)}</dd></div>
+            <div><dt>Revised balance</dt><dd>{aud(Math.max(0, totals.total - receivedCents))}</dd></div>
+          </> : null}
           {depositCents > 0 ? <div><dt>Deposit due</dt><dd>{aud(depositCents)}</dd></div> : null}
         </dl>
       </div>
 
       <input type="hidden" name="payload" value={JSON.stringify(payload)} />
+      {amending ? <fieldset className="invoice-fieldset">
+        <legend>Amendment</legend>
+        <label>Internal change note (optional)<input name="amendment_note" maxLength={320} placeholder="e.g. Corrected editing hours" /></label>
+        {belowPayments ? <p role="alert">The revised total must cover the {aud(receivedCents)} already paid.</p> : null}
+        {recipientChanged ? <p role="status">Changing the client or email address creates a new client link. Send the revised PDF to the correct recipient.</p> : null}
+      </fieldset> : null}
       <div className="invoice-submit-row">
-        <span>This saves a private draft. Nothing is emailed until you review and send it.</span>
+        <span>{amending ? "Saving updates the client’s online invoice. You can send the revised PDF afterwards." : "This saves a private draft. Nothing is emailed until you review and send it."}</span>
         <button className="invoice-primary" type="submit" disabled={!canSubmit || pending}>{pending ? "Saving…" : submitLabel}</button>
       </div>
     </div>

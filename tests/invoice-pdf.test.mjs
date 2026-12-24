@@ -82,6 +82,55 @@ test("invoice email cannot be sent without a valid PDF attachment", async (t) =>
   assert.equal(fetch.mock.callCount(), 0);
 });
 
+test("revised PDFs and resend emails identify the same invoice and revision", async (t) => {
+  const amended = { ...invoice, revision: 2 };
+  const revised = await renderer.createInvoicePdf({ invoice: amended, items, events, invoiceUrl });
+  assert.equal(revised.filename, `${invoice.invoice_number}-rev-2.pdf`);
+  const { email } = emailHarness();
+  let body;
+  t.mock.method(globalThis, "fetch", async (_, request) => {
+    body = JSON.parse(request.body);
+    return Response.json({ id: "fixture" });
+  });
+  await email.sendInvoiceEmail({ documentKind: "invoice", deliveryKind: "resend", invoiceNumber: invoice.invoice_number,
+    revision: 2, clientName: "Fixture", clientEmail: "fixture@example.invalid", dueDate: invoice.due_date,
+    total: "$120.00", balance: "$90.00", invoiceUrl, pdf: revised });
+  assert.match(body.subject, /Revision 2/);
+  assert.match(body.text, /Revision 2/);
+  assert.match(body.html, /Revision 2/);
+  assert.equal(body.attachments[0].filename, revised.filename);
+});
+
+test("historical PDFs require an admin and use archived items and payments without a live link", async () => {
+  let isAdmin = false;
+  let lookups = 0;
+  const snapshots = { invoice_snapshot: invoice, items_snapshot: items, payments_snapshot: events };
+  const db = { from(table) {
+    lookups++;
+    assert.equal(table, "invoice_revisions");
+    const query = { select: () => query, eq: () => query, maybeSingle: async () => ({ data: snapshots, error: null }) };
+    return query;
+  } };
+  const { GET } = loadTs(new URL("../app/invoice/[token]/pdf/route.ts", import.meta.url), {
+    "@/config/site": { siteConfig: {} },
+    "@/lib/invoice-document-access": { readClientInvoice: async () => ({ invoice, isAdmin, db }) },
+    "@/lib/invoice-document": {}, "@/lib/invoice-ledger": {},
+    "@/lib/invoice-pdf": { createInvoicePdf: async (input) => {
+      assert.deepEqual(input, { invoice, items, events, invoiceUrl: null });
+      return pdf;
+    } },
+  });
+  const get = (revision) => GET(new Request(`${invoiceUrl}/pdf?revision=${revision}`), { params: Promise.resolve({ token: invoice.public_token }) });
+  assert.equal((await get("0")).status, 404);
+  assert.equal(lookups, 0);
+  isAdmin = true;
+  assert.equal((await get("-1")).status, 400);
+  const archive = await get("0");
+  assert.equal(archive.status, 200);
+  assert.match(archive.headers.get("content-disposition"), /-archive\.pdf/);
+  assert.equal(lookups, 1);
+});
+
 test("a provider rejection remains a failed delivery when the attachment is present", async (t) => {
   const { email, logs } = emailHarness();
   t.mock.method(globalThis, "fetch", async () => new Response("Attachment rejected", { status: 422 }));

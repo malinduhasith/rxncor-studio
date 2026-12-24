@@ -9,6 +9,7 @@ import {
   estimateDecision,
   estimateExpired,
   invoiceDate,
+  invoiceVersionLabel,
   paymentTotals,
   snapshotValue,
   type InvoiceLedgerEvent,
@@ -48,7 +49,7 @@ export default async function InvoicePage({
   if (!document) notFound();
   const { db, invoice, isAdmin } = document;
   const [items, { data: auditRows, error: ledgerError }] = await Promise.all([
-    readInvoiceItems(db, invoice.id),
+    readInvoiceItems(db, invoice.id, invoice.updated_at),
     readInvoiceLedger(db, invoice.id),
   ]);
   if (ledgerError) throw new Error("Billing document is temporarily unavailable. Please try again.");
@@ -87,7 +88,7 @@ export default async function InvoicePage({
         {invoice.status === "void" ? <div className={styles.void}>VOID</div> : null}
         <header className={styles.header}>
           <div className={styles.brand}><b>RXNCOR</b><span>PHOTO / VIDEO / PRODUCTION</span></div>
-          <div className={styles.documentTitle}><span>{invoice.invoice_number}</span><h1>{label}</h1></div>
+          <div className={styles.documentTitle}><span>{invoiceVersionLabel(invoice)}</span><h1>{label}</h1></div>
         </header>
 
         {decision || isOverdue || totals.balance === 0 && !isEstimate ? (
